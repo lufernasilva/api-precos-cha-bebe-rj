@@ -15,7 +15,7 @@ from scrapers.vtex_store import VtexScraper
 app = FastAPI(
     title="API Preços Chá de Bebê - RJ",
     description="Busca e compara preços e promoções de itens infantis nas redes do Rio de Janeiro.",
-    version="1.1.0",
+    version="1.2.2",
 )
 
 app.add_middleware(
@@ -31,8 +31,12 @@ cache = TTLCache(maxsize=200, ttl=1800)
 LOJAS_RJ = [
     VtexScraper("Drogaria Venancio", "https://www.drogariavenancio.com.br"),
     VtexScraper("Drogarias Pacheco", "https://www.drogariaspacheco.com.br"),
+    VtexScraper("Drogasmil", "https://www.drogasmil.com.br"),
+    VtexScraper("Droga Raia", "https://www.drogaraia.com.br"),
     VtexScraper("Supermercado Zona Sul", "https://www.zonasul.com.br"),
     VtexScraper("Prezunic", "https://www.prezunic.com.br"),
+    VtexScraper("Supermercados Guanabara", "https://www.guanabara.com.br"),
+    VtexScraper("SuperMarket", "https://www.supermarket.com.br"),
 ]
 
 MARCAS_POR_CATEGORIA: Dict[str, List[str]] = {
@@ -52,10 +56,19 @@ TODAS_MARCAS_PRIORITARIAS: List[str] = sorted(
 
 MARCAS_EXIBICAO: List[str] = [
     "Pampers", "Huggies", "Babysec", "Granado", "Bepantol",
-    "Johnson's", "Johnson", "Cremer", "Mamypoko", "Buba",
-    "Mustela", "Dove", "Fisher-Price", "Chicco", "Minasrey", "Papi",
+    "Johnson's", "Cremer", "Mamypoko", "Buba", "Mustela",
+    "Dove", "Fisher-Price", "Chicco", "Minasrey", "Papi",
     "Pompom", "Hipoglos", "Dermodex", "Desitin", "Natus",
 ]
+
+MIN_UNIDADES_POR_TAMANHO: Dict[str, int] = {
+    "rn": 16,
+    "p": 20,
+    "m": 30,
+    "g": 30,
+    "xg": 28,
+    "xxg": 24,
+}
 
 TAMANHOS_FRALDA_VALIDOS = {"rn", "p", "m", "g", "xg", "xxg"}
 TERMOS_EXCLUIDOS_FRALDA = (
@@ -82,6 +95,13 @@ def _normalizar_texto(texto: str) -> str:
     return " ".join(sem_acento.lower().split())
 
 
+def _chave_canonica_marca(marca: str) -> str:
+    norm = _normalizar_texto(marca)
+    if norm.startswith("johnson"):
+        return "johnson"
+    return norm
+
+
 def _extrair_tamanho_fralda(texto_norm: str) -> Optional[str]:
     if (
         "recem nascido" in texto_norm
@@ -94,7 +114,11 @@ def _extrair_tamanho_fralda(texto_norm: str) -> Optional[str]:
 
 
 def _extrair_qtd_unidades(nome_produto: str) -> Optional[int]:
-    match = re.search(r"(\d+)\s*(?:unid(?:ades)?|un\b|tiras?)\b", nome_produto or "", re.IGNORECASE)
+    match = re.search(
+        r"(\d+)\s*(?:unid(?:ades)?|un\b|tiras?)\b",
+        nome_produto or "",
+        re.IGNORECASE,
+    )
     if not match:
         return None
     qtd = int(match.group(1))
@@ -173,8 +197,8 @@ def _extrair_marcas_resumo(ofertas: List[ProdutoOferta], limite: int = 4) -> Opt
     for o in ofertas:
         if o.marca:
             m_clean = o.marca.strip()
-            chave = _normalizar_texto(m_clean)
-            if m_clean and chave not in vistas:
+            chave = _chave_canonica_marca(m_clean)
+            if m_clean and chave and chave not in vistas:
                 vistas.add(chave)
                 marcas_unicas.append(m_clean)
                 if len(marcas_unicas) >= limite:
@@ -183,10 +207,10 @@ def _extrair_marcas_resumo(ofertas: List[ProdutoOferta], limite: int = 4) -> Opt
     for o in ofertas:
         texto_alvo = _normalizar_texto(f"{o.marca or ''} {o.nome or ''}")
         for marca in MARCAS_EXIBICAO:
-            chave = _normalizar_texto(marca)
+            chave = _chave_canonica_marca(marca)
             if chave in vistas:
                 continue
-            if re.search(rf"\b{re.escape(chave)}\b", texto_alvo):
+            if re.search(rf"\b{re.escape(_normalizar_texto(marca))}\b", texto_alvo):
                 vistas.add(chave)
                 marcas_unicas.append(marca)
                 if len(marcas_unicas) >= limite:
@@ -200,7 +224,7 @@ async def root() -> Dict[str, object]:
     """Status da API e rotas disponíveis."""
     return {
         "mensagem": "API Preços Chá de Bebê - RJ ativa",
-        "versao": "1.1.0",
+        "versao": "1.2.2",
         "endpoints": [
             "/docs",
             "/buscar?q=fralda+p",
@@ -289,20 +313,27 @@ async def sincronizar_lista(payload: PedidoSincronizacao) -> Dict[str, object]:
         )
         ofertas_validas = [
             o for o in ofertas
-            if o.preco_atual is not None and not math.isnan(float(o.preco_atual)) and float(o.preco_atual) > 0
+            if o.preco_atual is not None
+            and not math.isnan(float(o.preco_atual))
+            and float(o.preco_atual) > 0
         ]
         if not ofertas_validas:
             continue
 
         norm_item = _normalizar_texto(nome_item)
         eh_fralda = ("fralda" in norm_item) and ("pano" not in norm_item)
-        min_unidades = 30 if eh_fralda else 1
 
-        candidatas = [
-            o for o in ofertas_validas
-            if (_extrair_qtd_unidades(o.nome or "") is None) or (_extrair_qtd_unidades(o.nome or "") >= min_unidades)
-        ]
-        if not candidatas:
+        if eh_fralda:
+            tam = _extrair_tamanho_fralda(norm_item)
+            min_unidades = MIN_UNIDADES_POR_TAMANHO.get(tam or "", 30)
+            candidatas = [
+                o for o in ofertas_validas
+                if (_extrair_qtd_unidades(o.nome or "") is None)
+                or (_extrair_qtd_unidades(o.nome or "") >= min_unidades)
+            ]
+            if not candidatas:
+                candidatas = ofertas_validas
+        else:
             candidatas = ofertas_validas
 
         precos_ordenados = sorted(float(o.preco_atual) for o in candidatas)
@@ -338,7 +369,9 @@ async def sincronizar_lista(payload: PedidoSincronizacao) -> Dict[str, object]:
                 "rede": melhor.rede,
                 "produto": melhor.nome,
                 "precoAtual": round(float(melhor.preco_atual), 2),
-                "precoOriginal": round(float(melhor.preco_original), 2) if melhor.preco_original else None,
+                "precoOriginal": round(float(melhor.preco_original), 2)
+                if melhor.preco_original
+                else None,
                 "descontoPercentual": round(float(melhor.desconto_percentual))
                 if melhor.desconto_percentual
                 else None,
