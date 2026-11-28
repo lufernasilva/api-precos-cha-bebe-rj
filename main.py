@@ -1,6 +1,7 @@
 import asyncio
+import re
 import unicodedata
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from cachetools import TTLCache
 from fastapi import FastAPI, Query
@@ -13,7 +14,7 @@ from scrapers.vtex_store import VtexScraper
 app = FastAPI(
     title="API Preços Chá de Bebê - RJ",
     description="Busca e compara preços e promoções de itens infantis nas redes do Rio de Janeiro.",
-    version="1.0.0",
+    version="1.1.0",
 )
 
 app.add_middleware(
@@ -48,6 +49,17 @@ TODAS_MARCAS_PRIORITARIAS: List[str] = sorted(
     reverse=True,
 )
 
+TAMANHOS_FRALDA_VALIDOS = {"rn", "p", "m", "g", "xg", "xxg"}
+TERMOS_EXCLUIDOS_FRALDA = (
+    "splashers",
+    "nadar",
+    "piscina",
+    "agua",
+    "adulto",
+    "geriatrica",
+    "noturna adulta",
+)
+
 
 class PedidoSincronizacao(BaseModel):
     itens: List[str]
@@ -60,6 +72,54 @@ def _normalizar_texto(texto: str) -> str:
     nfkd = unicodedata.normalize("NFKD", texto or "")
     sem_acento = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
     return " ".join(sem_acento.lower().split())
+
+
+def _extrair_tamanho_fralda(texto_norm: str) -> Optional[str]:
+    if (
+        "recem nascido" in texto_norm
+        or "recem-nascido" in texto_norm
+        or re.search(r"\brn\b", texto_norm)
+    ):
+        return "rn"
+    match = re.search(r"\b(xxg|xg|p|m|g)\b", texto_norm)
+    return match.group(1) if match else None
+
+
+def _limpar_termo_busca(consulta: str) -> str:
+    q_norm = _normalizar_texto(consulta)
+    if "fralda" in q_norm:
+        tam = _extrair_tamanho_fralda(q_norm)
+        return f"fralda {tam}" if tam else "fralda infantil"
+
+    for ruido in ("pacote de ", "unidade ", "unidades ", "kit de "):
+        q_norm = q_norm.replace(ruido, "")
+    return q_norm.strip()
+
+
+def _validar_aderencia_item(prod: ProdutoOferta, consulta: str) -> bool:
+    q_norm = _normalizar_texto(consulta)
+    prod_norm = _normalizar_texto(f"{prod.marca or ''} {prod.nome or ''}")
+
+    if "fralda" in q_norm:
+        if any(termo in prod_norm for termo in TERMOS_EXCLUIDOS_FRALDA):
+            return False
+
+        tam_desejado = _extrair_tamanho_fralda(q_norm)
+        if tam_desejado:
+            tokens = re.findall(r"[a-z0-9]+", prod_norm)
+            tamanhos_no_produto = [t for t in tokens if t in TAMANHOS_FRALDA_VALIDOS]
+
+            if tam_desejado == "rn":
+                return "rn" in tamanhos_no_produto or "recem" in prod_norm
+
+            if tam_desejado not in tamanhos_no_produto:
+                return False
+
+            outros_tamanhos = [t for t in tamanhos_no_produto if t != tam_desejado]
+            if outros_tamanhos:
+                return False
+
+    return True
 
 
 def _marcas_alvo_para_consulta(consulta: str) -> List[str]:
@@ -95,9 +155,10 @@ async def root() -> Dict[str, object]:
     """Status da API e rotas disponíveis."""
     return {
         "mensagem": "API Preços Chá de Bebê - RJ ativa",
+        "versao": "1.1.0",
         "endpoints": [
             "/docs",
-            "/buscar?q=fralda+rn",
+            "/buscar?q=fralda+p",
             "/lista-cha-bebe",
             "/sincronizar-lista",
         ],
@@ -106,20 +167,26 @@ async def root() -> Dict[str, object]:
 
 @app.get("/buscar", response_model=List[ProdutoOferta])
 async def buscar_itens(
-    q: str = Query(..., description="Item de chá de bebê (ex: fralda pampers rn, lenco umedecido)"),
+    q: str = Query(..., description="Item de chá de bebê (ex: fralda p, lenco umedecido)"),
     apenas_promocoes: bool = Query(False, description="Filtrar apenas itens com desconto"),
     focar_marcas: bool = Query(True, description="Priorizar marcas principais da categoria"),
     cep_rj: str = Query("22790-701", description="CEP do Rio de Janeiro para disponibilidade regional"),
 ) -> List[ProdutoOferta]:
-    """Busca um item nas redes do RJ, prioriza marcas principais e ordena por preço."""
+    """Busca um item nas redes do RJ, valida tamanho/categoria, prioriza marcas e ordena por preço."""
     cache_key = f"{_normalizar_texto(q)}_{apenas_promocoes}_{focar_marcas}_{cep_rj.strip()}"
     if cache_key in cache:
         return cache[cache_key]
 
-    tarefas = [loja.buscar(q, limite=15) for loja in LOJAS_RJ]
+    termo_loja = _limpar_termo_busca(q)
+    tarefas = [loja.buscar(termo_loja, limite=20) for loja in LOJAS_RJ]
     listas_resultados = await asyncio.gather(*tarefas)
 
-    todos_produtos = [item for sublista in listas_resultados for item in sublista]
+    todos_produtos = [
+        item
+        for sublista in listas_resultados
+        for item in sublista
+        if _validar_aderencia_item(item, q)
+    ]
 
     if focar_marcas:
         prioritarios = _filtrar_principais_marcas(todos_produtos, q)
@@ -144,6 +211,7 @@ async def kit_basico_cha_bebe(
     """Retorna os 3 menores preços por categoria essencial de chá de bebê."""
     itens_padrao = [
         "fralda recem nascido",
+        "fralda p",
         "lenco umedecido",
         "pomada assadura",
         "sabonete liquido bebe",
@@ -164,7 +232,7 @@ async def kit_basico_cha_bebe(
 
 @app.post("/sincronizar-lista")
 async def sincronizar_lista(payload: PedidoSincronizacao) -> Dict[str, object]:
-    """Calcula faixa de preço, marcas reais e promoções vigentes no RJ para cada item nominal."""
+    """Calcula faixa de preço, marcas reais e oferta destaque no RJ para cada item nominal."""
     resultados: Dict[str, Dict[str, object]] = {}
 
     for nome_item in payload.itens:
@@ -195,17 +263,12 @@ async def sincronizar_lista(payload: PedidoSincronizacao) -> Dict[str, object]:
                 break
 
         promos = [o for o in ofertas if o.em_promocao]
+        melhor = promos[0] if promos else ofertas[0]
+
         if promos:
-            melhor = promos[0]
-            de_txt = f" (de R$ {melhor.preco_original:.2f})" if melhor.preco_original else ""
-            desc_txt = f" • {melhor.desconto_percentual:.0f}% OFF" if melhor.desconto_percentual else ""
-            nota = (
-                f"🔥 Promoção em {melhor.rede}: {melhor.nome} por "
-                f"R$ {melhor.preco_atual:.2f}{de_txt}{desc_txt}."
-            )
+            nota = f"Em oferta na {melhor.rede}: {melhor.nome}"
         else:
-            melhor = ofertas[0]
-            nota = f"Menor oferta atual em {melhor.rede}: {melhor.nome} por R$ {melhor.preco_atual:.2f}."
+            nota = f"Menor valor na {melhor.rede}: {melhor.nome}"
 
         resultados[nome_item] = {
             "tipBrands": ", ".join(marcas_unicas) if marcas_unicas else None,
@@ -213,7 +276,16 @@ async def sincronizar_lista(payload: PedidoSincronizacao) -> Dict[str, object]:
             "tipMaxPrice": max_preco,
             "tipNote": nota,
             "emPromocao": len(promos) > 0,
-            "linkMelhorOferta": melhor.link,
+            "ofertaDestaque": {
+                "rede": melhor.rede,
+                "produto": melhor.nome,
+                "precoAtual": round(melhor.preco_atual, 2),
+                "precoOriginal": round(melhor.preco_original, 2) if melhor.preco_original else None,
+                "descontoPercentual": round(melhor.desconto_percentual)
+                if melhor.desconto_percentual
+                else None,
+                "link": melhor.link,
+            },
         }
 
     return {"itens": resultados}
