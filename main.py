@@ -1,4 +1,5 @@
 import asyncio
+import unicodedata
 from typing import Dict, List
 
 from cachetools import TTLCache
@@ -17,7 +18,7 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Em produção, troque "*" pelo domínio do seu chá de bebê
+    allow_origins=["*"],  # Após validar em produção, você pode restringir ao domínio do seu site
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -32,11 +33,61 @@ LOJAS_RJ = [
     VtexScraper("Prezunic", "https://www.prezunic.com.br"),
 ]
 
+MARCAS_POR_CATEGORIA: Dict[str, List[str]] = {
+    "fralda": ["pampers", "huggies", "pompom", "cremer", "babysec", "mamypoko"],
+    "lenco": ["pampers", "huggies", "johnson", "turma da monica", "topz", "granado"],
+    "pomada": ["bepantol", "hipoglos", "dermodex", "desitin", "natus"],
+    "sabonete": ["johnson", "granado", "dove", "mustela", "cetaphil", "huggies", "pampers"],
+    "banho": ["johnson", "granado", "dove", "mustela", "cetaphil"],
+    "mamadeira": ["avent", "mam", "nuk", "lillo", "munchkin", "dr. brown"],
+}
+
+TODAS_MARCAS_PRIORITARIAS: List[str] = sorted(
+    {m for marcas in MARCAS_POR_CATEGORIA.values() for m in marcas},
+    key=len,
+    reverse=True,
+)
+
 
 class PedidoSincronizacao(BaseModel):
     itens: List[str]
     cep_rj: str = "22790-701"
     apenas_promocoes: bool = False
+    focar_marcas: bool = True
+
+
+def _normalizar_texto(texto: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", texto or "")
+    sem_acento = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    return " ".join(sem_acento.lower().split())
+
+
+def _marcas_alvo_para_consulta(consulta: str) -> List[str]:
+    q_norm = _normalizar_texto(consulta)
+    selecionadas: List[str] = []
+
+    for palavra_chave, marcas in MARCAS_POR_CATEGORIA.items():
+        if palavra_chave in q_norm:
+            for m in marcas:
+                if m not in selecionadas:
+                    selecionadas.append(m)
+
+    return selecionadas if selecionadas else TODAS_MARCAS_PRIORITARIAS
+
+
+def _filtrar_principais_marcas(
+    produtos: List[ProdutoOferta],
+    consulta: str,
+) -> List[ProdutoOferta]:
+    alvos = _marcas_alvo_para_consulta(consulta)
+    filtrados: List[ProdutoOferta] = []
+
+    for prod in produtos:
+        alvo_texto = _normalizar_texto(f"{prod.marca or ''} {prod.nome or ''}")
+        if any(marca in alvo_texto for marca in alvos):
+            filtrados.append(prod)
+
+    return filtrados
 
 
 @app.get("/")
@@ -57,10 +108,11 @@ async def root() -> Dict[str, object]:
 async def buscar_itens(
     q: str = Query(..., description="Item de chá de bebê (ex: fralda pampers rn, lenco umedecido)"),
     apenas_promocoes: bool = Query(False, description="Filtrar apenas itens com desconto"),
+    focar_marcas: bool = Query(True, description="Priorizar marcas principais da categoria"),
     cep_rj: str = Query("22790-701", description="CEP do Rio de Janeiro para disponibilidade regional"),
 ) -> List[ProdutoOferta]:
-    """Busca um item nas redes do RJ e ordena do menor para o maior preço."""
-    cache_key = f"{q.strip().lower()}_{apenas_promocoes}_{cep_rj.strip()}"
+    """Busca um item nas redes do RJ, prioriza marcas principais e ordena por preço."""
+    cache_key = f"{_normalizar_texto(q)}_{apenas_promocoes}_{focar_marcas}_{cep_rj.strip()}"
     if cache_key in cache:
         return cache[cache_key]
 
@@ -68,6 +120,11 @@ async def buscar_itens(
     listas_resultados = await asyncio.gather(*tarefas)
 
     todos_produtos = [item for sublista in listas_resultados for item in sublista]
+
+    if focar_marcas:
+        prioritarios = _filtrar_principais_marcas(todos_produtos, q)
+        if prioritarios:
+            todos_produtos = prioritarios
 
     if apenas_promocoes:
         todos_produtos = [p for p in todos_produtos if p.em_promocao]
@@ -81,6 +138,7 @@ async def buscar_itens(
 @app.get("/lista-cha-bebe")
 async def kit_basico_cha_bebe(
     apenas_promocoes: bool = Query(False, description="Filtrar apenas itens em promoção na cesta"),
+    focar_marcas: bool = Query(True, description="Priorizar marcas principais da categoria"),
     cep_rj: str = Query("22790-701", description="CEP do Rio de Janeiro"),
 ) -> Dict[str, List[ProdutoOferta]]:
     """Retorna os 3 menores preços por categoria essencial de chá de bebê."""
@@ -96,6 +154,7 @@ async def kit_basico_cha_bebe(
         ofertas = await buscar_itens(
             q=item,
             apenas_promocoes=apenas_promocoes,
+            focar_marcas=focar_marcas,
             cep_rj=cep_rj,
         )
         resultado_cesta[item] = ofertas[:3]
@@ -112,6 +171,7 @@ async def sincronizar_lista(payload: PedidoSincronizacao) -> Dict[str, object]:
         ofertas = await buscar_itens(
             q=nome_item,
             apenas_promocoes=payload.apenas_promocoes,
+            focar_marcas=payload.focar_marcas,
             cep_rj=payload.cep_rj,
         )
         if not ofertas:
@@ -125,7 +185,6 @@ async def sincronizar_lista(payload: PedidoSincronizacao) -> Dict[str, object]:
         amostra_teto = precos[: min(5, len(precos))]
         max_preco = max(min_preco, round(max(amostra_teto)))
 
-        # Extrai marcas únicas das principais ofertas sem repetir
         marcas_unicas: List[str] = []
         for o in ofertas[:8]:
             if o.marca:
