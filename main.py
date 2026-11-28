@@ -15,7 +15,7 @@ from scrapers.vtex_store import VtexScraper
 app = FastAPI(
     title="API Preços Chá de Bebê - RJ",
     description="Busca e compara preços e promoções de itens infantis nas redes do Rio de Janeiro.",
-    version="1.2.2",
+    version="1.2.3",
 )
 
 app.add_middleware(
@@ -224,7 +224,7 @@ async def root() -> Dict[str, object]:
     """Status da API e rotas disponíveis."""
     return {
         "mensagem": "API Preços Chá de Bebê - RJ ativa",
-        "versao": "1.2.2",
+        "versao": "1.2.3",
         "endpoints": [
             "/docs",
             "/buscar?q=fralda+p",
@@ -338,8 +338,8 @@ async def sincronizar_lista(payload: PedidoSincronizacao) -> Dict[str, object]:
 
         precos_ordenados = sorted(float(o.preco_atual) for o in candidatas)
         n = len(precos_ordenados)
-        idx_min = max(0, min(n - 1, math.floor((n - 1) * 0.25)))
-        idx_max = max(idx_min, min(n - 1, math.floor((n - 1) * 0.80)))
+        idx_min = max(0, min(n - 1, math.floor((n - 1) * 0.20)))
+        idx_max = max(idx_min, min(n - 1, math.floor((n - 1) * 0.70)))
 
         min_preco = round(precos_ordenados[idx_min])
         max_preco = max(min_preco, round(precos_ordenados[idx_max]))
@@ -351,6 +351,12 @@ async def sincronizar_lista(payload: PedidoSincronizacao) -> Dict[str, object]:
         base_destaque = na_faixa if na_faixa else candidatas
         promos = [o for o in base_destaque if o.em_promocao]
         melhor = promos[0] if promos else base_destaque[len(base_destaque) // 2]
+
+        preco_melhor = round(float(melhor.preco_atual))
+        if preco_melhor < min_preco:
+            min_preco = preco_melhor
+        if preco_melhor > max_preco:
+            max_preco = preco_melhor
 
         marcas_str = _extrair_marcas_resumo(candidatas, limite=4)
 
